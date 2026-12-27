@@ -3,6 +3,21 @@ import path from 'node:path';
 
 export type SessionRole = 'system' | 'user' | 'assistant' | 'tool';
 
+export interface TextContentPart {
+  type: 'text';
+  text: string;
+}
+
+export interface ImageUrlContentPart {
+  type: 'image_url';
+  image_url: {
+    url: string;
+  };
+}
+
+export type UserContentPart = TextContentPart | ImageUrlContentPart;
+export type SessionContent = string | UserContentPart[];
+
 export interface AssistantToolCall {
   id: string;
   type: 'function';
@@ -15,7 +30,7 @@ export interface AssistantToolCall {
 /** 与 OpenAI / DeepSeek 消息格式保持结构兼容的会话消息 */
 export interface SessionMessage {
   role: SessionRole;
-  content: string | null;
+  content: SessionContent | null;
   tool_calls?: AssistantToolCall[];
   tool_call_id?: string;
 }
@@ -57,8 +72,13 @@ export class Session {
     return this.append({ role: 'system', content });
   }
 
-  appendUser(content: string): this {
+  appendUser(content: SessionContent): this {
     return this.append({ role: 'user', content });
+  }
+
+  setMessageContent(index: number, content: SessionContent): void {
+    const message = this.messages[index];
+    if (message) message.content = content;
   }
 
   getMessages(): readonly SessionMessage[] {

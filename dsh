@@ -1,0 +1,2 @@
+#!/bin/bash
+exec node /root/my-crawler-agent/dist/index.js "$@"

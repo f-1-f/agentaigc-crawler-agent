@@ -28,3 +28,6 @@ coverage/
 .env
 node_modules/
 dist/
+
+# Runtime trace (may contain session/tool data)
+/trace.jsonl

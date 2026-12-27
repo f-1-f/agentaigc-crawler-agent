@@ -2,7 +2,7 @@
 export interface SearchResult {
   title: string;
   url: string;
-  summary: string;
+  snippet: string;
 }
 
 /** 搜索后端抽象接口：新增搜索源只需实现该接口并注册到 FusionSearch */

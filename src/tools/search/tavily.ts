@@ -1,8 +1,9 @@
 import axios from 'axios';
 import type { SearchBackend, SearchResult } from './types';
+import { effectiveTimeout } from '../../core/runstate';
 
 const TAVILY_ENDPOINT = 'https://api.tavily.com/search';
-const SEARCH_TIMEOUT_MS = 10000;
+const SEARCH_TIMEOUT_MS = 12000;
 
 /** Tavily 搜索后端：把 Tavily 响应映射为统一的 SearchResult 结构 */
 export class TavilyBackend implements SearchBackend {
@@ -20,7 +21,7 @@ export class TavilyBackend implements SearchBackend {
         search_depth: 'basic',
         max_results: limit,
       },
-      { timeout: SEARCH_TIMEOUT_MS },
+      { timeout: effectiveTimeout(SEARCH_TIMEOUT_MS) },
     );
 
     const results = Array.isArray(response.data?.results) ? response.data.results : [];
@@ -29,7 +30,7 @@ export class TavilyBackend implements SearchBackend {
       .map((item: any) => ({
         title: typeof item.title === 'string' ? item.title : item.url,
         url: item.url,
-        summary: typeof item.content === 'string' ? item.content : '',
+        snippet: typeof item.content === 'string' ? item.content : '',
       }));
   }
 }

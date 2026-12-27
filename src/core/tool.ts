@@ -11,6 +11,7 @@ export type ToolArgs = Record<string, unknown>;
 export interface ToolParameterProperty {
   type: string;
   description?: string;
+  items?: ToolParameterProperty;
 }
 
 export interface ToolParameters {
