@@ -1,167 +1,142 @@
-# 精简版 DeepSeek Harness Agent
+# 网络检索与网页抓取 Agent
 
-一个运行在终端里的 **AI 爬虫 Agent**，也是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 核心架构的极简复刻：
+一个用于 Harness Bench 检索/爬虫任务的命令行 Agent。它保留了本地交互式问答模式，同时支持 Bench Runner 的一次性、非交互执行模式：接收题目后自主搜索、抓取网页、整理证据，并在超时前输出可提交的最终答案。
 
-- **多轮工具调用**：模型可以连续搜索、抓取、再搜索，最多 5 轮，直到信息足够才回答
-- **会话持久化**：每一轮问答结束后，完整对话历史写入本地 `session.json`
-- **彩色终端界面**：`boxen` 边框 + `chalk` 配色，实时展示工具调用轨迹
-- **分层架构**：core（工具 / 注册表 / 会话 / Agent 循环）与 tools（具体能力）解耦，UI 只负责渲染
+## 主要能力
 
-## 架构
+- **多轮工具调用**：模型可连续进行搜索、网页抓取、证据复核和答案收敛。
+- **多搜索后端**：支持 Tavily、Firecrawl、Bing、DuckDuckGo、360 搜索等通道，并包含结果融合、排序、查询改写和失败兜底。
+- **网页正文抓取**：支持普通网页抓取、批量抓取、HTML 正文清洗、编码处理和代理/临时 CA 兼容。
+- **证据摘要**：保存已获取的搜索结果和网页正文，在模型上下文变長或接近超时预算时生成证据摘要，避免答案丢失。
+- **答案清洗**：清理模型误输出的工具标签、查询回显和调试文本，尽量保证最终答案是题目要求的正文、列表或表格。
+- **Bench 输出协议**：Bench 模式下输出 `hb_result` 标记内的结果，并以非零状态码表示失败。
+- **运行轨迹**：记录 `trace.jsonl` 和会话文件，便于复盘工具调用、证据来源和失败原因；这些运行产物不提交到 Git。
+- **可选视觉能力**：图片理解模块保留在代码中；正式 Runner 默认通过 `BENCH_DISABLE_VISION=1` 关闭，以避免图片模型超时阻塞整题。
+- **超时保护**：包含单题时间预算、停止新检索和强制输出机制，为平台提交预留时间。
 
-```
+## 目录结构
+
+```text
 src/
-├── index.ts              # TUI 外壳：banner、REPL、事件渲染（唯一依赖 chalk/boxen 的文件）
+├── index.ts                     # 程序入口：交互模式、Bench 模式、watchdog 和最终输出
 ├── core/
-│   ├── tool.ts           # 工具能力的 Service Definition（与模型、UI 无关）
-│   ├── registry.ts       # 工具注册表：查找、schema 转换、统一错误处理
-│   ├── session.ts        # 会话日志：持有消息历史并写入 session.json
-│   └── agent.ts          # Agent 循环：多轮工具调用（最多 5 轮）
+│   ├── agent.ts                 # Agent 循环、模型请求、工具调用和最终答案重试
+│   ├── answer.ts                # 最终答案清洗与工具标签去除
+│   ├── artifacts.ts             # 输出产物和结果格式处理
+│   ├── network.ts               # 代理、CA、HTTP 客户端等网络兼容处理
+│   ├── runstate.ts              # 证据收集、摘要和超时兜底
+│   ├── session.ts               # 会话消息管理
+│   ├── tool.ts                  # 工具定义与注册
+│   ├── trace.ts                 # Trace 记录
+│   └── vision.ts                # 可选图片理解能力
 └── tools/
-    ├── web_search.ts     # Tavily 搜索能力
-    └── web_fetch.ts      # 网页抓取能力（axios + cheerio）
-```
-
-与 DeepSeek Harness 概念的对应关系：
-
-| 本项目 | DeepSeek Harness 中的对应物 |
-| --- | --- |
-| `core/tool.ts` | 能力 seam 的 Service Definition（工具契约） |
-| `core/registry.ts` | `ctx.tools` 工具注册表与执行流水线 |
-| `core/session.ts` | Session 日志（模型上下文的唯一来源） |
-| `core/agent.ts` | `agent-loop`（turn / step / tool call） |
-| `tools/*.ts` | 具体能力提供方（web 搜索、网页抓取） |
-| `src/index.ts` | 应用外壳 / TUI，只消费 core 发出的事件 |
-
-核心原则和 Harness 一致：**core 不依赖终端界面，工具不依赖模型提供方**。UI 通过 `AgentEvent` 感知运行过程，工具只负责执行并返回文本结果。
-
-## 工作流程
-
-```
-用户提问
-   │
-   ▼
-┌────────────────────────────────────────────┐
-│ Agent 调用 deepseek-chat（附带工具 schema）│
-└────────────────────────────────────────────┘
-   │
-   ├── 模型返回 tool_calls ──► ToolRegistry 执行 ──► 结果回传 ──┐
-   │                                                            │
-   │◄────────────── 下一轮（最多 5 轮）──────────────────────────┘
-   │
-   ├── 模型返回纯文本 ──► 打印回答，写入 session.json
-   │
-   └── 达到 5 轮上限 ──► 发起一次不带工具的请求，强制模型基于已有信息作答
+    ├── web_search.ts            # 搜索工具入口
+    ├── web_fetch.ts             # 单网页抓取与正文抽取
+    ├── web_fetch_many.ts        # 批量网页抓取
+    └── search/
+        ├── fusion.ts            # 多后端结果融合
+        ├── rank.ts              # 搜索结果排序
+        ├── rewrite.ts           # 查询改写
+        ├── tavily.ts            # Tavily 后端
+        ├── firecrawl.ts         # Firecrawl 后端
+        ├── bing.ts              # Bing 后端
+        ├── duckduckgo.ts        # DuckDuckGo 后端
+        └── so360.ts             # 360 搜索后端
+run.sh                           # 云主机/Runner 启动脚本
+dsh                              # 兼容旧启动方式的包装脚本
+package.json
+tsconfig.json
 ```
 
 ## 环境要求
 
-- **Node.js 20.x**（已在 Node 20.12.2 验证；本项目所有依赖均已锁定为 Node 20 可用版本）
-- DeepSeek API Key（[platform.deepseek.com](https://platform.deepseek.com/)）
-- Tavily API Key（[tavily.com](https://tavily.com/)）
+- Node.js `20.12.2`（`package.json` 中声明的版本）
+- npm
+- 可访问模型服务、搜索服务和目标网页的网络环境
 
-> 依赖刻意停留在 Node 20 兼容版本：`openai@4`、`cheerio@1.0.0`、`boxen@5`、`chalk@4`，无需 Node 22/24。
-
-## 快速开始
+## 本地开发
 
 ```bash
-# 1. 安装依赖
 npm install
+npm run build
+npm start
+```
 
-# 2. 创建 .env
-cat > .env <<'EOF'
-DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxx
-DEEPSEEK_BASE_URL=https://api.deepseek.com
-TAVILY_API_KEY=tvly-xxxxxxxxxxxxxxxx
-EOF
+开发模式可直接运行 TypeScript 源码：
 
-# 3. 编译并运行（开发模式）
+```bash
 npm run dev
 ```
 
-启动后直接输入问题，例如：
+类型检查：
 
-```
-➤ 请输入指令 (输入 exit 退出): 帮我找一下 TypeScript 5.4 有哪些新特性
-```
-
-终端会依次显示每一轮的工具调用，例如：
-
-```
-⏳ AI 正在思考...
- 🛠️  Tool Trace (第 1 轮): web_search ({"query":"TypeScript 5.4 new features"})
-   ↳ 返回 486 字符: 关于 "TypeScript 5.4 new features" 的真实搜索结果：...
-🔁 进入第 2/5 轮
- 🛠️  Tool Trace (第 2 轮): web_fetch ({"url":"https://devblogs.microsoft.com/typescript/..."})
+```bash
+npm run typecheck
 ```
 
-## 常用命令
+## Bench 部署与运行
 
-| 命令 | 说明 |
+云端 Runner 部署目录为 `/root/my-crawler-agent`，启动入口是：
+
+```bash
+bash /root/my-crawler-agent/run.sh
+```
+
+`run.sh` 会：
+
+1. 尝试加载 `/root/.zhihu-agent.env`；
+2. 加载项目目录下的 `.env`；
+3. 设置 Bench 默认环境变量；
+4. 执行 `node /root/my-crawler-agent/dist/index.js "$@"`。
+
+因此更新源码后，需要在部署目录重新编译：
+
+```bash
+cd /root/my-crawler-agent
+npm run build
+```
+
+Bench Runner 会通过命令行参数或运行环境注入模型服务地址、认证信息和题目输入；不要把平台临时 Token 写入仓库。
+
+## 环境变量
+
+`.env` 只保存在运行机器上，已被 `.gitignore` 排除，不能提交到 GitHub。
+
+常用变量包括：
+
+| 变量 | 说明 |
 | --- | --- |
-| `npm run dev` | 用 ts-node 直接运行 TypeScript 源码 |
-| `npm run build` | 编译到 `dist/` |
-| `npm start` | 运行已编译的 `dist/index.js` |
-| `npm run typecheck` | 仅做类型检查 |
+| `FIRECRAWL_API_KEY` | Firecrawl 搜索/抓取密钥 |
+| `FIRECRAWL_SEARCH_ENABLED` | 是否启用 Firecrawl 搜索 |
+| `FIRECRAWL_SCRAPE_ENABLED` | 是否启用 Firecrawl 网页抓取 |
+| `FIRECRAWL_SEARCH_CALL_BUDGET` | 单题 Firecrawl 搜索调用预算 |
+| `FIRECRAWL_SEARCH_RESULT_LIMIT` | 每次 Firecrawl 搜索返回结果数 |
+| `FIRECRAWL_SCRAPE_LIMIT` | 单题 Firecrawl 抓取预算 |
+| `TAVILY_API_KEY` | Tavily 搜索密钥 |
+| `BENCH_DISABLE_VISION` | 设为 `1` 时关闭图片理解，默认在 `run.sh` 中开启 |
+| `AGENT_MAX_ROUNDS` | Agent 最大工具轮数，`run.sh` 默认设为 `8` |
 
-## 配置项
+模型服务相关变量由 Bench Runner 或本地 `.env` 按实际运行方式提供。
 
-| 环境变量 | 说明 |
-| --- | --- |
-| `DEEPSEEK_API_KEY` | DeepSeek API 密钥（必填） |
-| `DEEPSEEK_BASE_URL` | OpenAI 兼容接口地址，默认 `https://api.deepseek.com` |
-| `TAVILY_API_KEY` | Tavily 搜索密钥（使用 `web_search` 时必填） |
+## 数据与安全
 
-## session.json
+以下文件或目录包含运行数据、密钥或本地状态，均不应提交：
 
-每次 `Agent.run()` 结束（包括出错的情况）都会在**工作目录**写入 `session.json`，结构如下：
+- `.env`、`.env.*`（`.env.example` 除外）
+- `session.json`
+- `trace.jsonl`
+- `*.log`
+- `node_modules/`
+- `dist/`
 
-```json
-{
-  "version": 1,
-  "createdAt": "2026-11-26T09:00:00.000Z",
-  "updatedAt": "2026-11-26T09:00:05.000Z",
-  "messages": [
-    { "role": "system", "content": "你是一个网络爬虫助手..." },
-    { "role": "user", "content": "帮我查一下 TypeScript 5.4 的新特性" },
-    {
-      "role": "assistant",
-      "content": null,
-      "tool_calls": [
-        {
-          "id": "call_abc",
-          "type": "function",
-          "function": { "name": "web_search", "arguments": "{\"query\":\"TypeScript 5.4\"}" }
-        }
-      ]
-    },
-    { "role": "tool", "tool_call_id": "call_abc", "content": "关于 ... 的搜索结果..." }
-  ]
-}
-```
-
-每次启动会新建一个会话，因此再次运行会覆盖上一次的 `session.json`。该文件已在 `.gitignore` 中排除。
-
-## 多轮调用与容错
-
-- 模型每轮都会拿到完整的对话历史（含此前的工具结果）和工具 schema，因此可以自主决定继续搜索/抓取还是回答。
-- 工具执行失败、参数 JSON 解析失败、未知工具名、参数缺失都不会中断循环，而是作为工具结果回传给模型，让它自行纠正。
-- 单次网页抓取超时 8 秒、正文最多 3000 字符，避免上下文无限膨胀。
-- 最多 5 轮工具调用；到上限后强制模型基于已有结果作答，防止死循环。
-
-## 新增一个工具
-
-1. 在 `src/tools/` 下创建文件，导出一个实现 `Tool` 接口的对象（名称、描述、参数 schema、`execute`）。
-2. 在 `src/index.ts` 中注册：`registry.register(myTool)`。
-
-无需修改 `Agent` 或 UI：注册表会自动把工具 schema 传给模型，Agent 循环也会自动执行它。
+仓库中只保留源码、启动脚本、依赖清单和文档。
 
 ## 已知限制
 
-- `web_fetch` 只抓取静态 HTML，不执行 JavaScript，也没有反爬处理。
-- 不支持流式输出，一次提问处理期间终端会等待。
-- 不支持从 `session.json` 恢复历史（仅写入）。
-- 仅本地单用户使用，没有并发控制。
+- 登录墙、验证码、扫码授权和平台反爬策略可能导致部分页面无法直接抓取。
+- 纯动态渲染页面、视频内容、长图 OCR 和复杂图表读数可能需要额外的专用能力。
+- 搜索后端的结果质量和额度会影响答案命中率；Agent 会优先使用公开网页和可访问证据。
+- 本项目不绕过验证码、登录权限或网站访问控制。
 
 ## License
 
